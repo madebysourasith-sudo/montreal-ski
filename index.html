@@ -165,9 +165,9 @@ const rand=()=>((seed=Math.imul(seed,1664525)+1013904223>>>0)/4294967296);
 const clamp=THREE.MathUtils.clamp, mod=THREE.MathUtils.euclideanModulo;
 const vec=(x,y,z)=>new THREE.Vector3(x,y,z);
 function group(parent){const g=new THREE.Group();parent.add(g);return g}
-// The mountain plate is fixed to world bearings. Lighting changes on the same
-// rock faces, so the skyline remains continuous through the weather cycle.
+// Decode the panorama once. Like the piste, it stays linear up to the final pass.
 const skyMap=new THREE.TextureLoader().load(VISTA_URI);
+skyMap.colorSpace=THREE.SRGBColorSpace;
 
 const sky=new THREE.Mesh(new THREE.SphereGeometry(620,48,32),new THREE.ShaderMaterial({
  side:THREE.BackSide,depthWrite:false,fog:false,
@@ -181,7 +181,7 @@ const sky=new THREE.Mesh(new THREE.SphereGeometry(620,48,32),new THREE.ShaderMat
   vec2 uv=vec2(.5+yaw/2.78,(elevation+1.025)/.986);
   uv.x=1.-abs(mod(uv.x,2.)-1.);
   vec3 day=texture2D(plate,clamp(uv,0.,1.)).rgb;
-  day=mix(day,vec3(.31,.55,.80),smoothstep(.96,1.22,uv.y));
+  day=mix(day,vec3(.0783,.2633,.6038),smoothstep(.96,1.22,uv.y));
   gl_FragColor=vec4(day,1.);
  }`
 }));
@@ -942,7 +942,10 @@ void main(){vec2 d=v-anchor;vec2 a=vec2(aspect,1.);vec2 corner=max(anchor,1.-anc
  float peripheral=smoothstep(.13,.64,length(d*vec2(aspect,1.)));
  float snowMask=1.-smoothstep(focus.y-.04,focus.y+.19,v.y);
  vec2 streak=(v-focus)*peripheral*snowMask*(.012*sqrt(amount)+.021*rush*rush);
- gl_FragColor=(texture2D(map,uv)+texture2D(map,uv-streak*.33)+texture2D(map,uv-streak*.66)+texture2D(map,uv-streak))*.25;
+ gl_FragColor=texture2D(map,uv);
+ if(rush>.012||amount>.000001){
+  gl_FragColor=(gl_FragColor+texture2D(map,uv-streak*.33)+texture2D(map,uv-streak*.66)+texture2D(map,uv-streak))*.25;
+ }
 #include <colorspace_fragment>
 }`});screen.add(new THREE.Mesh(new THREE.PlaneGeometry(2,2),lens));
 const dialog=document.querySelector('dialog[aria-labelledby="roomTitle"]');
@@ -1395,7 +1398,10 @@ soundButton.onclick=async()=>{
  if(listen)await windAudio.ctx.resume();
  else setWindLevel(false,0,0);
 };
-document.addEventListener('visibilitychange',()=>{if(document.hidden)setWindLevel(false,0,0)});
+document.addEventListener('visibilitychange',()=>{
+ last=performance.now();
+ if(document.hidden)setWindLevel(false,0,0);
+});
 
 let carve=0,crouch=0,braking=0,heading=0,camX=aim.x,flow=0,bank=0,chaseGrade=fallLine(0,offset).drop;
 // Positive load is pressure on the right (outside) ski in a left turn.
@@ -1481,13 +1487,17 @@ function posePoles(dt){
     }
    }
   }
-  // Release from the last reachable pose, even if a slow frame skipped past it.
-  if(limb.phase==='contact'&&(travel-limb.plantedAt>=1.02||limb.clock>=.21)){
-   limb.phase='release';limb.clock=0;limb.from.copy(limb.direction);
-  }
+  // A fast skier can pass a planted tip in one frame. Release before the
+  // anchored pole can pull the glove away from the grip pose or flip uphill.
   if(limb.phase==='contact'){
    limb.tipWorld.set(limb.anchorX,0,travel-limb.anchorStation);
    limb.tipWorld.y=snowSurface(limb.tipWorld.x,limb.tipWorld.z)-.008;
+   const reach=limb.tipWorld.distanceTo(gripWorld);
+   if(limb.clock>0&&(Math.abs(reach-poleLength)>.095||travel-limb.plantedAt>.22||limb.clock>=.21)){
+    limb.phase='release';limb.clock=0;limb.from.copy(limb.direction);
+   }
+  }
+  if(limb.phase==='contact'){
    poleDir.subVectors(limb.tipWorld,gripWorld).normalize();
    // The tip is pinned in piste coordinates. The grip pivots over it until release.
    freeGrip.copy(gripWorld);gripWorld.copy(limb.tipWorld).addScaledVector(poleDir,-poleLength);
@@ -1575,7 +1585,7 @@ function startRace(){
  travel=speed=offset=steer=lateralSpeed=carve=crouch=braking=edgeLoad=bodyLoad=incomingLoad=heading=bank=flow=0;
  camX=center(0);chaseGrade=fallLine(0,0).drop;lookYaw=lookPitch=viewYaw=viewPitch=0;
  keys.clear();fingers.clear();touchBrake=touchTuck=false;age.fill(2);life.fill(1);plantSide=neutralTime=0;
- for(const arm of arms){arm.phase='carry';arm.prepared=false;arm.clock=0}
+ for(const arm of arms){arm.phase='carry';arm.prepared=false;arm.clock=0;arm.releaseOffset.set(0,0,0)}
  lastStation=lastSample=0;lastX=center(0);trackData.fill(0);recordPoint(0,lastX,.21);trackMap.needsUpdate=true;
  $('hud').hidden=false;$('result').hidden=true;$('pause').disabled=false;
  syncPause();raceNotice('3',0);raceHud();canvas.focus({preventScroll:true});
@@ -1601,7 +1611,10 @@ function raceStep(dt,tuck,brake,pressure,steering){
  const count=Math.ceil(dt*90),h=dt/count;
  for(let k=0;k<count;k++){
   const prev=travel,oldOffset=offset;
-  steer=clamp(steer+steering*h*7.4,-5.2,5.2);offset=damp(offset,steer,4.6,h);
+  steer=clamp(steer+steering*h*7.4,-5.2,5.2);
+  // A steering command can lead the skier, but the edges need forward travel.
+  const sideStep=.49*speed*h;
+  offset+=clamp(damp(offset,steer,4.6,h)-offset,-sideStep,sideStep);
   const slope=fallLine(prev,offset);
   const v=clamp(speed+(9.81*slope.sine-.32-1.65*pressure-(brake?8.6:0)-(brake?.032:tuck?.0061:.0165)*speed*speed)*h,0,35);
   travel+=h*(speed+v)*.5/slope.length;speed=v;
@@ -1685,7 +1698,9 @@ function render(now){
  const x=center(travel)+offset,y=height(x,travel);
  if(motion>0){
   const side=(x-previousX)/motion;lateralSpeed=damp(lateralSpeed,side,7,motion);
-  const desired=-Math.atan2(lateralSpeed,delta/motion);
+  // Blend into the fall line as the skier slows. At rest even tiny residual
+  // sideways velocity otherwise turns the whole rig and helmet by 90 degrees.
+  const desired=clamp(-Math.atan2(lateralSpeed,Math.max(4,delta/motion)),-.68,.68);
   const previousHeading=heading;heading=damp(heading,desired,9,motion);
   const angularVelocity=(heading-previousHeading)/motion;
   carve=damp(carve,clamp(angularVelocity*.83-lateralSpeed*.1,-1,1),5,motion);
@@ -1736,9 +1751,10 @@ function render(now){
  vanishing.set(center(travel+25)+offset,height(center(travel+25)+offset,travel+25),-25).project(camera);
  lens.uniforms.focus.value.set(clamp(vanishing.x*.5+.5,.21,.79),clamp(vanishing.y*.5+.5,.25,.76));
  lens.uniforms.rush.value=motion?optic:0;
- const post=wide>.002||lens.uniforms.rush.value>.012;
- renderer.setRenderTarget(post?target:null);renderer.render(scene,camera);
- if(post){renderer.setRenderTarget(null);renderer.render(screen,flat)}
+ // Keep one colour conversion and shader pipeline at every speed, including
+ // countdown and pause. Switching render targets mid-run caused a visible flash.
+ renderer.setRenderTarget(target);renderer.render(scene,camera);
+ renderer.setRenderTarget(null);renderer.render(screen,flat);
  animateGallery(now);
  requestAnimationFrame(render);
 }
